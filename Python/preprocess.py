@@ -15,6 +15,7 @@ import argparse
 import glob
 import os
 import re
+import shutil  # <-- AJOUT pour supprimer les anciens dossiers de sortie
 
 import matplotlib
 
@@ -27,7 +28,7 @@ from scipy.signal import butter, savgol_filter, sosfiltfilt
 
 # ---------------------------Paramètres--------------------------- #
 RACINE = os.path.dirname(os.path.abspath(__file__))
-DOSSIER_ENTREE = os.path.join(RACINE, "csv", "clean")
+NOM_DOSSIER = "moteur_6_pas_2"  # <-- Dossier cible par défaut (modifiable facilement)
 
 T_PRE_S = 0  # temps moteur à l'arrêt enregistré avant l'échelon (à supprimer)
 METHODE = "butter"  # "butter" (Butterworth zéro-phase) ou "savgol" (Savitzky-Golay)
@@ -356,7 +357,7 @@ def tracer_synthese(resultats, dossier):
         a_w.plot(r["t"], r["vitesse_filtree"], color=couleur, lw=1.3)
     a_w.axhline(W_PLEIN_ECHELLE, color=INK2, lw=0.9, ls="--")
     a_w.annotate("plein échelle ADC (5 rad/s)", xy=(0.02, W_PLEIN_ECHELLE), xytext=(0, -13),
-                 textcoords="offset points", color=INK2, fontsize=9)  # fmt: skip
+                textcoords="offset points", color=INK2, fontsize=9)  # fmt: skip
     a_i.set_ylabel("Courant filtré (A)")
     a_w.set_ylabel("Vitesse filtrée (rad/s)")
     a_w.set_xlabel("Temps depuis l'échelon (s)")
@@ -401,11 +402,91 @@ def lister_csv(entrees):
     return sorted(set(fichiers))
 
 
+def nettoyer_dossier(chemin_dossier):
+    """Supprime un dossier et son contenu s'il existe déjà."""
+    if os.path.isdir(chemin_dossier):
+        shutil.rmtree(chemin_dossier)
+
+
+def lancer_pretraitement(
+    nom_dossier=NOM_DOSSIER,
+    methode=METHODE,
+    fc=FC_HZ,
+    ordre=ORDRE,
+    fenetre=FENETRE,
+    t_pre=T_PRE_S,
+    frac_regime=FRAC_REGIME,
+    sans_figures=False,
+):
+    """Lance le prétraitement sur <nom_dossier>/csv/clean et génère les sorties dans <nom_dossier>."""
+    # Accepte un nom de sous-dossier (ex: "moteur_6_pas_2") ou un chemin complet
+    dossier_base = nom_dossier if os.path.isabs(nom_dossier) else os.path.join(RACINE, nom_dossier)
+    dossier_entree = os.path.join(dossier_base, "csv", "clean")
+
+    fichiers = lister_csv([dossier_entree])
+    if not fichiers:
+        raise FileNotFoundError(f"Aucun CSV trouvé dans : {dossier_entree}")
+
+    dossier_filtre = os.path.join(dossier_base, "csv", "filtre")
+    dossier_dataset = os.path.join(dossier_base, "dataset")
+    dossier_fig = os.path.join(dossier_base, "figures")
+
+    # Suppression des anciennes sorties si elles existent déjà
+    for d in (dossier_filtre, dossier_dataset, dossier_fig):
+        nettoyer_dossier(d)
+
+    print(
+        f"[{os.path.basename(dossier_base)}] {len(fichiers)} fichier(s), méthode = {methode}"
+        + (f", fc = {fc:g} Hz, ordre {ordre}" if methode == "butter" else f", fenêtre = {fenetre} pts")
+    )
+
+    resultats = []
+    for chemin in fichiers:
+        print(f"- {os.path.basename(chemin)}")
+        try:
+            r = traiter_fichier(chemin, methode, fc, ordre, fenetre, t_pre, frac_regime)
+            ecrire_csv_filtre(r, dossier_filtre)
+            if not sans_figures:
+                tracer_essai(r, dossier_fig)
+            resultats.append(r)
+        except Exception as erreur:
+            print(f"  ERREUR : {erreur}. Fichier ignoré.")
+
+    if not resultats:
+        raise RuntimeError("Aucun fichier traité avec succès.")
+
+    chemin_resume, resume = ecrire_resume(resultats, dossier_dataset)
+    chemin_npz = ecrire_npz(resultats, dossier_dataset)
+    if not sans_figures:
+        tracer_synthese(resultats, dossier_fig)
+
+    print(
+        "\n"
+        + resume[
+            [
+                "pwm_nominal_pct", "courant_ss_A", "vitesse_ss_rad_s",
+                "tau_vitesse_s", "tau_courant_s", "sature", "regime_etabli", "utilisable",
+            ]
+        ].to_string(index=False)
+    )
+    nb_ok = int(resume["utilisable"].sum())
+    print(f"\n{nb_ok}/{len(resume)} essai(s) exploitable(s).")
+    if resume["sature"].any():
+        print(
+            "ATTENTION : vitesse saturée à 5 rad/s (plein échelle de l'ADC) pour : "
+            + ", ".join(f"{p:g} %" for p in resume.loc[resume["sature"], "pwm_nominal_pct"])
+        )
+    print(f"CSV filtrés : {dossier_filtre}\nRésumé      : {chemin_resume}\nDataset     : {chemin_npz}")
+    if not sans_figures:
+        print(f"Figures     : {dossier_fig}")
+
+    return resume
+
+
 # ----------------------------Lancement--------------------------- #
 if __name__ == "__main__":
     parseur = argparse.ArgumentParser(description="Prétraitement de la campagne d'essais moteur CC")
-    parseur.add_argument("entrees", nargs="*", help="dossier(s) ou fichier(s) CSV clean (défaut : csv/clean)")
-    parseur.add_argument("--sortie", default=RACINE, help="dossier racine des sorties (défaut : à côté du script)")
+    parseur.add_argument("dossier", nargs="?", default=NOM_DOSSIER, help=f"nom du dossier de test (défaut : {NOM_DOSSIER})")
     parseur.add_argument("--methode", choices=["butter", "savgol"], default=METHODE)
     parseur.add_argument("--fc", type=float, default=FC_HZ, help=f"coupure Butterworth en Hz (défaut : {FC_HZ:g})")
     parseur.add_argument("--ordre", type=int, default=ORDRE, help=f"ordre Butterworth (défaut : {ORDRE})")
@@ -415,43 +496,13 @@ if __name__ == "__main__":
     parseur.add_argument("--sans-figures", action="store_true", help="ne pas générer les PNG")
     args = parseur.parse_args()
 
-    fichiers = lister_csv(args.entrees)
-    if not fichiers:
-        raise SystemExit(f"Aucun CSV trouvé (dossier par défaut : {DOSSIER_ENTREE})")
-
-    dossier_filtre = os.path.join(args.sortie, "csv", "filtre")
-    dossier_dataset = os.path.join(args.sortie, "dataset")
-    dossier_fig = os.path.join(args.sortie, "figures")
-
-    print(f"{len(fichiers)} fichier(s), méthode = {args.methode}"
-          + (f", fc = {args.fc:g} Hz, ordre {args.ordre}" if args.methode == "butter" else f", fenêtre = {args.fenetre} pts"))  # fmt: skip
-    resultats = []
-    for chemin in fichiers:
-        print(f"- {os.path.basename(chemin)}")
-        try:
-            r = traiter_fichier(chemin, args.methode, args.fc, args.ordre, args.fenetre, args.pre, args.frac_regime)
-            ecrire_csv_filtre(r, dossier_filtre)
-            if not args.sans_figures:
-                tracer_essai(r, dossier_fig)
-            resultats.append(r)
-        except Exception as erreur:
-            print(f"  ERREUR : {erreur}. Fichier ignoré.")
-
-    if not resultats:
-        raise SystemExit("Aucun fichier traité.")
-
-    chemin_resume, resume = ecrire_resume(resultats, dossier_dataset)
-    chemin_npz = ecrire_npz(resultats, dossier_dataset)
-    if not args.sans_figures:
-        tracer_synthese(resultats, dossier_fig)
-
-    print("\n" + resume[["pwm_nominal_pct", "courant_ss_A", "vitesse_ss_rad_s", "tau_vitesse_s",
-                         "tau_courant_s", "sature", "regime_etabli", "utilisable"]].to_string(index=False))  # fmt: skip
-    nb_ok = int(resume["utilisable"].sum())
-    print(f"\n{nb_ok}/{len(resume)} essai(s) exploitable(s).")
-    if (resume["sature"]).any():
-        print("ATTENTION : vitesse saturée à 5 rad/s (plein échelle de l'ADC) pour : "
-              + ", ".join(f"{p:g} %" for p in resume.loc[resume["sature"], "pwm_nominal_pct"]))  # fmt: skip
-    print(f"CSV filtrés : {dossier_filtre}\nRésumé      : {chemin_resume}\nDataset     : {chemin_npz}")
-    if not args.sans_figures:
-        print(f"Figures     : {dossier_fig}")
+    lancer_pretraitement(
+        nom_dossier=args.dossier,
+        methode=args.methode,
+        fc=args.fc,
+        ordre=args.ordre,
+        fenetre=args.fenetre,
+        t_pre=args.pre,
+        frac_regime=args.frac_regime,
+        sans_figures=args.sans_figures,
+    )
