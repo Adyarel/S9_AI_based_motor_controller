@@ -1,14 +1,14 @@
 # ------------------------------------------------------------ #
 # Auteur : LOUINEAU Ronan - GE5
-# Date : 30/11/26
+# Date : 14/12/26
 # Description : Point d'entrée principal (échelon simple, dataset
-#               classique et campagne multi-échelons depuis CSV)
+#               classique et campagne multi-échelons auto ou CSV)
 # ------------------------------------------------------------ #
 
 import os
 from datetime import datetime
 
-# Import des fonctions d'acquisition, tracé et traitement
+# Import des fonctions d'acquisition, tracé, génération et traitement
 from acquisition_moteur_v3 import (
     acquisition,
     acquisition_sequence,
@@ -17,10 +17,11 @@ from acquisition_moteur_v3 import (
 from tracer_courbes_v2 import tracer
 from gen_data_set import lancer_campagne
 from preprocess import lancer_pretraitement
+from dataset_generation_V2.dataset_generation import generer_dataset_aleatoire
 
 
 def start_1(pwm_prct, duree_s, nom_du_test, repos_s=0):
-    repertoire_base = os.path.join(os.path.dirname(os.path.abspath(__name__)), nom_du_test, "csv")
+    repertoire_base = os.path.join(os.path.dirname(os.path.abspath(__file__)), nom_du_test, "csv")
     BRUT_DIR = os.path.join(repertoire_base, "brut")
     CLEAN_DIR = os.path.join(repertoire_base, "clean")
 
@@ -51,7 +52,7 @@ def start_1_data_set(
     if nom_du_test is None:
         nom_du_test = datetime.now().strftime("dataset_%Y%m%d_%H%M%S")
 
-    repertoire_base = os.path.join(os.path.dirname(os.path.abspath(__name__)), nom_du_test, "csv")
+    repertoire_base = os.path.join(os.path.dirname(os.path.abspath(__file__)), nom_du_test, "csv")
     BRUT_DIR = os.path.join(repertoire_base, "brut")
     CLEAN_DIR = os.path.join(repertoire_base, "clean")
 
@@ -84,19 +85,48 @@ def start_1_data_set(
 
 
 def start_multi_echelon(
-    csv_echantillon="echantillons.csv",
+    nb_echantillons=10,
     nom_du_test=None,
     duree_max_dataset_s=7.5,
     repos_s=2.0,
     afficher_courbes=False,
     lancer_model=False,
+    csv_echantillon=None,
+    commande_nb_min=5,
+    commande_nb_max=10,
+    duree_min_ms=500,
+    duree_max_ms=1000,
+    pwm_min_pct=10,
+    pwm_max_pct=90,
+    delta_pwm_max=30,
 ):
     if nom_du_test is None:
         nom_du_test = datetime.now().strftime("multi_echelons_%Y%m%d_%H%M%S")
 
-    repertoire_base = os.path.join(os.path.dirname(os.path.abspath(__name__)), nom_du_test, "csv")
+    dossier_test = os.path.join(os.path.dirname(os.path.abspath(__file__)), nom_du_test)
+    repertoire_base = os.path.join(dossier_test, "csv")
     BRUT_DIR = os.path.join(repertoire_base, "brut")
     CLEAN_DIR = os.path.join(repertoire_base, "clean")
+
+    # Génération automatique du CSV si aucun fichier existant n'est fourni
+    if csv_echantillon is None:
+        print(f"Génération automatique de {nb_echantillons} séquence(s) aléatoire(s)...")
+        csv_echantillon = str(
+            generer_dataset_aleatoire(
+                nb_echantillons=nb_echantillons,
+                commande_nb_min=commande_nb_min,
+                commande_nb_max=commande_nb_max,
+                duree_min_ms=duree_min_ms,
+                duree_max_ms=duree_max_ms,
+                pwm_min_pct=pwm_min_pct,
+                pwm_max_pct=pwm_max_pct,
+                delta_pwm_max=delta_pwm_max,
+                filename=f"consignes_{nom_du_test}.csv",
+                output_dir=dossier_test,
+            )
+        )
+    else:
+        print(f"Utilisation du fichier CSV fourni : {csv_echantillon}")
 
     print(f"Lancement de la campagne multi-échelons '{nom_du_test}' (Ctrl+C pour arrêter à tout moment)...")
 
@@ -182,24 +212,33 @@ def aide2():
 
 def aide3():
     print("""
-3) LANCER UNE CAMPAGNE MULTI-ÉCHELONS (SANS ARRÊT ENTRE ÉCHELONS) :
-    start_multi_echelon(csv_echantillon="echantillons.csv", nom_du_test=None,
+3) LANCER UNE CAMPAGNE MULTI-ÉCHELONS (GÉNÉRATION AUTO OU DEPUIS CSV) :
+    start_multi_echelon(nb_echantillons=10, nom_du_test=None,
                         duree_max_dataset_s=7.5, repos_s=2.0,
-                        afficher_courbes=False, lancer_model=False)
+                        afficher_courbes=False, lancer_model=False,
+                        csv_echantillon=None, ...)
 
-    Paramètres :
-    - csv_echantillon     : fichier CSV généré par dataset_generation.py
-                            (défaut : "echantillons.csv")
+    Paramètres principaux :
+    - nb_echantillons     : nombre de séquences aléatoires à générer si aucun CSV
+                            n'est fourni (défaut : 10)
     - nom_du_test         : nom du dossier de sauvegarde (défaut : date/heure auto)
     - duree_max_dataset_s : durée max d'une séquence en s pour fixer n_dec
                             et garder un Te constant (défaut : 7.5)
     - repos_s             : temps d'arrêt entre deux séquences en s (défaut : 2.0)
     - afficher_courbes    : True pour afficher chaque graphique (défaut : False)
     - lancer_model        : True pour lancer l'entraînement à la fin (défaut : False)
+    - csv_echantillon     : (Optionnel) chemin vers un CSV existant ; si None,
+                            génère automatiquement le CSV dans le dossier du test
+
+    Paramètres optionnels de génération aléatoire (si csv_echantillon=None) :
+    - commande_nb_min=5, commande_nb_max=10
+    - duree_min_ms=500, duree_max_ms=1000
+    - pwm_min_pct=10, pwm_max_pct=90, delta_pwm_max=30
 
     Exemples :
-    >>> start_multi_echelon("echantillons.csv", "dataset_rl_v1")
-    >>> start_multi_echelon("echantillons.csv", "test_3_seq", afficher_courbes=True)
+    >>> start_multi_echelon(15, "dataset_rl_v1")
+    >>> start_multi_echelon(nb_echantillons=5, pwm_min_pct=20, pwm_max_pct=80)
+    >>> start_multi_echelon(csv_echantillon="echantillons.csv", nom_du_test="test_csv")
 
 ------------------------------------------------------------------------
 """)
