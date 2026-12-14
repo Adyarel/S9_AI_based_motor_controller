@@ -24,6 +24,11 @@
 #define Fclkio 16000000.0
 #define NB_MAX 1400   // taille du tampon : 2 tableaux x 1400 x 2 octets = 5600 octets de SRAM (8 ko sur Mega)
 
+volatile uint32_t somme_adc = 0;
+volatile uint16_t min_adc = 1023;
+volatile uint16_t max_adc = 0;
+volatile uint16_t nb_valides = 0;
+
 // --- Assignation des broches ---
 const int PIN_ALIM = A9; // PK1 : tension fixe
 //const int PIN_CAPTEUR_COURANT = A14; // PK6 : Capteur courant (10 V/A)
@@ -32,9 +37,9 @@ const int PIN_ALIM = A9; // PK1 : tension fixe
 #define ADMUX_COURANT ((1 << REFS0) | 6) //canal ADC14 = A14 (courant)
 #define ADMUX_VITESSE ((1 << REFS0) | 7) // et ADC15 = A15 (vitesse)   // MUX5 (dans ADCSRB) reste à 1 pour les deux canaux  
 
-// Prédiviseur ADC /32 -> horloge ADC 500 kHz, une conversion = 26 µs
-// (une seule conversion par déclenchement : large marge sur les 100 µs d'une période MLI)
-#define ADC_PRESCALER ((1 << ADPS2) | (1 << ADPS0))
+// Remplacer la ligne ADC_PRESCALER existante par :
+// Prédiviseur ADC /64 -> horloge ADC 250 kHz, une conversion = 52 µs
+#define ADC_PRESCALER ((1 << ADPS2) | (1 << ADPS1))
 
 volatile uint16_t tab_courant[NB_MAX];
 volatile uint16_t tab_vitesse[NB_MAX];
@@ -91,28 +96,52 @@ void setup() {
 // (si n_dec > 1) sont faites sur le même canal et ignorées.
 ISR(ADC_vect) {
   periodes++;
+  uint16_t val = ADC;
+
+  // On ignore la 1re conversion après changement de canal (si n_dec > 1)
+  // pour laisser le Sample & Hold se stabiliser (suppression de la diaphonie)
+  if (!(cpt_dec == n_dec && n_dec > 1)) {
+    somme_adc += val;
+    if (val < min_adc) min_adc = val;
+    if (val > max_adc) max_adc = val;
+    nb_valides++;
+  }
+
   if (--cpt_dec == 0) {
+    uint16_t resultat;
+    if (nb_valides >= 3) {
+      // Moyenne tronquée : on rejette le pic haut et le pic bas
+      resultat = (somme_adc - min_adc - max_adc) / (nb_valides - 2);
+    } else if (nb_valides > 0) {
+      resultat = somme_adc / nb_valides;
+    } else {
+      resultat = val;
+    }
+
+    // Réinitialisation pour le prochain canal
     cpt_dec = n_dec;
+    somme_adc = 0;
+    min_adc = 1023;
+    max_adc = 0;
+    nb_valides = 0;
+
     if (etape == 0) {
-      tab_courant[idx] = ADC;
-      ADMUX = ADMUX_VITESSE;           // le prochain instant mesurera la vitesse
+      tab_courant[idx] = resultat;
+      ADMUX = ADMUX_VITESSE;
       etape = 1;
     } else {
-      tab_vitesse[idx] = ADC;
-      ADMUX = ADMUX_COURANT;           // le prochain instant mesurera le courant
+      tab_vitesse[idx] = resultat;
+      ADMUX = ADMUX_COURANT;
       etape = 0;
       idx++;
       if (idx >= nb_ech) {
-        ADCSRA &= ~((1 << ADATE) | (1 << ADIE));   // fin : plus de déclenchement, plus d'interruption
+        ADCSRA &= ~((1 << ADATE) | (1 << ADIE));
         fini = true;
       }
     }
   }
-  // ADMUX est modifié AVANT l'acquittement du déclencheur (sinon on ne sait pas
-  // quel canal sera converti au prochain BOTTOM)
-  TIFR1 = (1 << TOV1);                 // acquitte le déclencheur, sinon pas de nouveau déclenchement
-  // Un déclenchement manqué se détecte côté Python : durée mesurée par micros()
-  // incohérente avec le nombre de périodes MLI comptées (variable "periodes").
+
+  TIFR1 = (1 << TOV1);
 }
 
 
@@ -126,6 +155,11 @@ void acquisition(uint16_t consigne, uint16_t n, uint16_t nb) {
   perdus = 0;
   etape = 0;
   fini = false;
+
+  somme_adc = 0;
+  min_adc = 1023;
+  max_adc = 0;
+  nb_valides = 0;
 
   ADMUX = ADMUX_COURANT;
   ADCSRA |= (1 << ADIF);                  // efface un éventuel drapeau ADC en attente
