@@ -3,6 +3,9 @@ Python\csv
 Python\figures
 Python\modele
 
+# 2. Ré-autoriser les fichiers CSV dans __Dataset et tous ses sous-dossiers
+!__Dataset/**/*.csv
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
