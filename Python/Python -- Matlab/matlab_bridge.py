@@ -46,7 +46,8 @@ import numpy as np
 
 # ---------------------------Paramètres--------------------------- #
 SEPARATEUR = ","        # le même que dans acquisition_moteur.py
-DOSSIER_MATLAB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "MatLab")
+# DOSSIER_MATLAB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "MatLab")
+DOSSIER_MATLAB = os.path.dirname(os.path.abspath(__file__))
 
 
 # ---------------------------Conversions-------------------------- #
