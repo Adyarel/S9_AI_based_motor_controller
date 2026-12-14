@@ -3,10 +3,27 @@
 # Date : 14/12/26
 # Description : Point d'entrée principal (échelon simple, dataset
 #               classique et campagne multi-échelons auto ou CSV)
+#               Supporte le moteur réel (Arduino) et Simulink
 # ------------------------------------------------------------ #
 
 import os
+import sys
 from datetime import datetime
+
+# Compatible exécution classique (__file__) ET interpréteur interactif (Shift+Entrée)
+DOSSIER_SCRIPT = (
+    os.path.dirname(os.path.abspath(__file__))
+    if "__file__" in globals()
+    else os.getcwd()
+)
+if DOSSIER_SCRIPT not in sys.path:
+    sys.path.insert(0, DOSSIER_SCRIPT)
+
+# ============================================================ #
+# CONFIGURATION PAR DÉFAUT (False = Moteur réel | True = MATLAB)
+# ============================================================ #
+MODE_SIMULATION = False
+MODELE_SIMULINK = "modele_moteur_2"
 
 # Import des fonctions d'acquisition, tracé, génération et traitement
 from acquisition_moteur_v3 import (
@@ -19,20 +36,52 @@ from gen_data_set import lancer_campagne
 from preprocess import lancer_pretraitement
 from dataset_generation_V2.dataset_generation import generer_dataset_aleatoire
 
+# Import optionnel du pont Simulink
+try:
+    from acquisition_simulink import (
+        acquisition_simulink_simple,
+        acquisition_simulink_campagne,
+        acquisition_simulink_depuis_csv,
+    )
+    SIMULINK_DISPONIBLE = True
+    ERREUR_IMPORT_SIMULINK = None
+except ImportError as _err:
+    SIMULINK_DISPONIBLE = False
+    ERREUR_IMPORT_SIMULINK = _err
 
-def start_1(pwm_prct, duree_s, nom_du_test, repos_s=0):
-    repertoire_base = os.path.join(os.path.dirname(os.path.abspath(__file__)), nom_du_test, "csv")
+
+def _resoudre_mode(simulation):
+    """Détermine si l'on utilise Simulink (True) ou le moteur réel (False)."""
+    actif = MODE_SIMULATION if simulation is None else bool(simulation)
+    if actif and not SIMULINK_DISPONIBLE:
+        raise ImportError(
+            f"Impossible de charger 'acquisition_simulink.py' : {ERREUR_IMPORT_SIMULINK}"
+        )
+    return actif
+
+
+def start_1(pwm_prct, duree_s, nom_du_test, repos_s=0, simulation=None, modele_simulink=MODELE_SIMULINK):
+    utiliser_sim = _resoudre_mode(simulation)
+    repertoire_base = os.path.join(DOSSIER_SCRIPT, nom_du_test, "csv")
     BRUT_DIR = os.path.join(repertoire_base, "brut")
     CLEAN_DIR = os.path.join(repertoire_base, "clean")
 
-    # Récupération des chemins complets des FICHIERS générés
-    chemin_brut, chemin_clean = acquisition(
-        pwm_prct, duree_s, repos_s,
-        dossier_brut=BRUT_DIR,
-        dossier_clean=CLEAN_DIR
-    )
+    if utiliser_sim:
+        print(f"[SIMULINK] Mesure simple : PWM={pwm_prct}%, durée={duree_s}s...")
+        chemin_brut, chemin_clean = acquisition_simulink_simple(
+            pwm_prct=pwm_prct,
+            duree_s=duree_s,
+            modele=modele_simulink,
+            dossier_brut=BRUT_DIR,
+            dossier_clean=CLEAN_DIR,
+        )
+    else:
+        chemin_brut, chemin_clean = acquisition(
+            pwm_prct, duree_s, repos_s,
+            dossier_brut=BRUT_DIR,
+            dossier_clean=CLEAN_DIR
+        )
 
-    # On passe le fichier CSV (chemin_clean) et non le dossier (CLEAN_DIR)
     if chemin_clean is not None:
         tracer(chemin_clean)
 
@@ -48,32 +97,47 @@ def start_1_data_set(
     repos_s=0,
     afficher_courbes=False,
     lancer_model=False,
+    simulation=None,
+    modele_simulink=MODELE_SIMULINK,
 ):
+    utiliser_sim = _resoudre_mode(simulation)
     if nom_du_test is None:
-        nom_du_test = datetime.now().strftime("dataset_%Y%m%d_%H%M%S")
+        prefixe = "sim_dataset" if utiliser_sim else "dataset"
+        nom_du_test = datetime.now().strftime(f"{prefixe}_%Y%m%d_%H%M%S")
 
-    repertoire_base = os.path.join(os.path.dirname(os.path.abspath(__file__)), nom_du_test, "csv")
+    repertoire_base = os.path.join(DOSSIER_SCRIPT, nom_du_test, "csv")
     BRUT_DIR = os.path.join(repertoire_base, "brut")
     CLEAN_DIR = os.path.join(repertoire_base, "clean")
 
-    print(f"Lancement du dataset '{nom_du_test}' (Ctrl+C pour arrêter à tout moment)...")
+    cible = f"SIMULINK ({modele_simulink})" if utiliser_sim else "MOTEUR RÉEL"
+    print(f"Lancement du dataset '{nom_du_test}' sur [{cible}] (Ctrl+C pour arrêter)...")
 
     try:
-        lancer_campagne(
-            pwm_debut=pwm_prct_debut,
-            pwm_fin=pwm_prct_fin,
-            pas_pwm=pas_pwm_info,
-            duree_mesure_s=duree_de_1_mesure_s,
-            repos_entre_essai_s=repos_s,
-            dossier_brut=BRUT_DIR,
-            dossier_clean=CLEAN_DIR
-        )
+        if utiliser_sim:
+            acquisition_simulink_campagne(
+                pwm_debut=pwm_prct_debut,
+                pwm_fin=pwm_prct_fin,
+                pas_pwm=pas_pwm_info,
+                duree_mesure_s=duree_de_1_mesure_s,
+                modele=modele_simulink,
+                dossier_brut=BRUT_DIR,
+                dossier_clean=CLEAN_DIR,
+            )
+        else:
+            lancer_campagne(
+                pwm_debut=pwm_prct_debut,
+                pwm_fin=pwm_prct_fin,
+                pas_pwm=pas_pwm_info,
+                duree_mesure_s=duree_de_1_mesure_s,
+                repos_entre_essai_s=repos_s,
+                dossier_brut=BRUT_DIR,
+                dossier_clean=CLEAN_DIR
+            )
     except KeyboardInterrupt:
         print("\n[ARRET] Campagne interrompue par l'utilisateur.")
         print(f"Les mesures déjà terminées sont conservées dans : {repertoire_base}")
         return
 
-    # Génération automatique des graphiques pour tous les CSV propres
     if os.path.isdir(CLEAN_DIR):
         fichiers_csv = sorted(f for f in os.listdir(CLEAN_DIR) if f.endswith(".csv"))
         print(f"Génération de {len(fichiers_csv)} graphique(s)...")
@@ -99,11 +163,15 @@ def start_multi_echelon(
     pwm_min_pct=10,
     pwm_max_pct=90,
     delta_pwm_max=30,
+    simulation=None,
+    modele_simulink=MODELE_SIMULINK,
 ):
+    utiliser_sim = _resoudre_mode(simulation)
     if nom_du_test is None:
-        nom_du_test = datetime.now().strftime("multi_echelons_%Y%m%d_%H%M%S")
+        prefixe = "sim_multi_echelons" if utiliser_sim else "multi_echelons"
+        nom_du_test = datetime.now().strftime(f"{prefixe}_%Y%m%d_%H%M%S")
 
-    dossier_test = os.path.join(os.path.dirname(os.path.abspath(__file__)), nom_du_test)
+    dossier_test = os.path.join(DOSSIER_SCRIPT, nom_du_test)
     repertoire_base = os.path.join(dossier_test, "csv")
     BRUT_DIR = os.path.join(repertoire_base, "brut")
     CLEAN_DIR = os.path.join(repertoire_base, "clean")
@@ -128,16 +196,26 @@ def start_multi_echelon(
     else:
         print(f"Utilisation du fichier CSV fourni : {csv_echantillon}")
 
-    print(f"Lancement de la campagne multi-échelons '{nom_du_test}' (Ctrl+C pour arrêter à tout moment)...")
+    cible = f"SIMULINK ({modele_simulink})" if utiliser_sim else "MOTEUR RÉEL"
+    print(f"Lancement de la campagne multi-échelons '{nom_du_test}' sur [{cible}] (Ctrl+C pour arrêter)...")
 
     try:
-        acquisition_depuis_csv(
-            chemin_echantillons=csv_echantillon,
-            duree_max_dataset_s=duree_max_dataset_s,
-            repos_s=repos_s,
-            dossier_brut=BRUT_DIR,
-            dossier_clean=CLEAN_DIR,
-        )
+        if utiliser_sim:
+            acquisition_simulink_depuis_csv(
+                chemin_echantillons=csv_echantillon,
+                modele=modele_simulink,
+                duree_max_dataset_s=duree_max_dataset_s,
+                dossier_brut=BRUT_DIR,
+                dossier_clean=CLEAN_DIR,
+            )
+        else:
+            acquisition_depuis_csv(
+                chemin_echantillons=csv_echantillon,
+                duree_max_dataset_s=duree_max_dataset_s,
+                repos_s=repos_s,
+                dossier_brut=BRUT_DIR,
+                dossier_clean=CLEAN_DIR,
+            )
     except KeyboardInterrupt:
         print("\n[ARRET] Campagne multi-échelons interrompue par l'utilisateur.")
         print(f"Les mesures déjà terminées sont conservées dans : {repertoire_base}")
@@ -160,9 +238,11 @@ def entrainement_model(nom):
 
 # ------------------------- Documentation / Aide ------------------------- #
 def aide_debut():
-    print("""
+    mode_txt = "SIMULATION MATLAB" if MODE_SIMULATION else "MOTEUR RÉEL (Arduino)"
+    print(f"""
 ========================================================================
                 GUIDE D'UTILISATION - ACQUISITION MOTEUR
+                Mode actuel par défaut : {mode_txt}
 ========================================================================
 """)
 
@@ -170,16 +250,18 @@ def aide_debut():
 def aide1():
     print("""
 1) LANCER UNE SEULE MESURE (avec tracé automatique) :
-    start_1(pwm_prct, duree_s, nom_du_test, repos_s=0)
+    start_1(pwm_prct, duree_s, nom_du_test, repos_s=0, simulation=None)
 
     Paramètres :
     - pwm_prct    : consigne PWM en % (0 à 100)
     - duree_s     : durée de la mesure en secondes (ex: 2.0)
     - nom_du_test : nom du dossier de sauvegarde (ex: "moteur_3")
     - repos_s     : temps d'arrêt avant l'échelon en s (défaut : 0)
+    - simulation  : None (suit MODE_SIMULATION), False (moteur), True (Simulink)
 
-    Exemple :
+    Exemples :
     >>> start_1(50, 2, "moteur_3")
+    >>> start_1(50, 2, "test_sim", simulation=True)
 
 ------------------------------------------------------------------------
 """)
@@ -190,21 +272,11 @@ def aide2():
 2) LANCER UNE CAMPAGNE ÉCHELONS SIMPLES (DATASET CLASSIQUE) :
     start_1_data_set(pwm_prct_debut=20, pwm_prct_fin=100, pas_pwm_info=10,
                     duree_de_1_mesure_s=1.5, nom_du_test=None, repos_s=0,
-                    afficher_courbes=False, lancer_model=False)
-
-    Paramètres :
-    - pwm_prct_debut      : PWM de départ en % (défaut : 20)
-    - pwm_prct_fin        : PWM de fin en % (défaut : 100)
-    - pas_pwm_info        : pas entre deux essais en % (défaut : 10)
-    - duree_de_1_mesure_s : durée de chaque mesure en s (défaut : 1.5)
-    - nom_du_test         : nom du dossier (défaut : date/heure auto)
-    - repos_s             : temps d'arrêt entre essais en s (défaut : 0)
-    - afficher_courbes    : True pour tracer tous les CSV à la fin (défaut : False)
-    - lancer_model        : True pour lancer l'entraînement à la fin (défaut : False)
+                    afficher_courbes=False, lancer_model=False, simulation=None)
 
     Exemples :
     >>> start_1_data_set(30, 90, 10, 1.5, "moteur_3_pas10")
-    >>> start_1_data_set(30, 90, 20, 1.5, "test_rapide", afficher_courbes=True)
+    >>> start_1_data_set(30, 90, 10, 1.5, "sim_pas10", simulation=True)
 
 ------------------------------------------------------------------------
 """)
@@ -216,29 +288,11 @@ def aide3():
     start_multi_echelon(nb_echantillons=10, nom_du_test=None,
                         duree_max_dataset_s=7.5, repos_s=2.0,
                         afficher_courbes=False, lancer_model=False,
-                        csv_echantillon=None, ...)
-
-    Paramètres principaux :
-    - nb_echantillons     : nombre de séquences aléatoires à générer si aucun CSV
-                            n'est fourni (défaut : 10)
-    - nom_du_test         : nom du dossier de sauvegarde (défaut : date/heure auto)
-    - duree_max_dataset_s : durée max d'une séquence en s pour fixer n_dec
-                            et garder un Te constant (défaut : 7.5)
-    - repos_s             : temps d'arrêt entre deux séquences en s (défaut : 2.0)
-    - afficher_courbes    : True pour afficher chaque graphique (défaut : False)
-    - lancer_model        : True pour lancer l'entraînement à la fin (défaut : False)
-    - csv_echantillon     : (Optionnel) chemin vers un CSV existant ; si None,
-                            génère automatiquement le CSV dans le dossier du test
-
-    Paramètres optionnels de génération aléatoire (si csv_echantillon=None) :
-    - commande_nb_min=5, commande_nb_max=10
-    - duree_min_ms=500, duree_max_ms=1000
-    - pwm_min_pct=10, pwm_max_pct=90, delta_pwm_max=30
+                        csv_echantillon=None, simulation=None, ...)
 
     Exemples :
-    >>> start_multi_echelon(15, "dataset_rl_v1")
-    >>> start_multi_echelon(nb_echantillons=5, pwm_min_pct=20, pwm_max_pct=80)
-    >>> start_multi_echelon(csv_echantillon="echantillons.csv", nom_du_test="test_csv")
+    >>> start_multi_echelon(15, "dataset_rl_v1")                  # Moteur réel
+    >>> start_multi_echelon(50, "dataset_sim_v1", simulation=True) # Simulink
 
 ------------------------------------------------------------------------
 """)

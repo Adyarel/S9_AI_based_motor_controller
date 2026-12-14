@@ -1,0 +1,4 @@
+nb_commandes,duree1_ms,pwm1_pct,duree2_ms,pwm2_pct,duree3_ms,pwm3_pct,duree4_ms,pwm4_pct,duree5_ms,pwm5_pct
+5,800,30,800,60,800,90,800,50,800,20
+5,800,30,800,60,800,90,800,50,800,20
+5,800,30,800,60,800,90,800,50,800,20
