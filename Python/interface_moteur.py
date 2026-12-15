@@ -3,9 +3,9 @@
 #               (mesure simple, dataset, campagne multi-échelons
 #                et génération des consignes)
 #               Cible au choix : moteur réel (Arduino) ou simulation
-#               Simulink (MATLAB), comme MODE_SIMULATION dans START.py.
+#               Simulink (MATLAB) avec gestion des perturbations Cr(t).
 #
-# A placer dans le même dossier que START.py, puis :
+# À placer dans le même dossier que START.py, puis :
 #     python interface_moteur.py
 #
 # Chaque acquisition tourne dans un processus séparé : la fenêtre
@@ -35,7 +35,8 @@ def executer_acquisition(nom_fonction, params_json, fichier_stop):
     """Exécuté dans le processus fils : appelle une fonction de START.py."""
     import _thread
 
-    sys.path.insert(0, DOSSIER)
+    if DOSSIER not in sys.path:
+        sys.path.insert(0, DOSSIER)
     import START
 
     def surveiller_arret():
@@ -65,8 +66,8 @@ class Interface(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Acquisition moteur CC")
-        self.geometry("1100x880")
-        self.minsize(900, 700)
+        self.geometry("1120x900")
+        self.minsize(920, 720)
         self.configure(bg=FOND)
 
         self.processus = None
@@ -75,8 +76,18 @@ class Interface(tk.Tk):
         self.file_messages = queue.Queue()
         self.sequences = []          # liste de listes [(durée_ms, pwm_pct), ...]
         self.non_enregistre = False  # consignes modifiées depuis le dernier CSV
+
+        # Cible et paramètres Simulink / Perturbation Cr
         self.mode_sim = tk.BooleanVar(value=False)               # False = moteur réel, True = Simulink
         self.modele_sim = tk.StringVar(value="modele_moteur_2")  # nom du modèle Simulink
+        self.mode_cr = tk.StringVar(value="aucune")
+        self.mode_cr_manuel = False
+        self.cr_constante = tk.StringVar(value="0.04")
+        self.cr_t_debut = tk.StringVar(value="1.0")
+        self.cr_t_fin = tk.StringVar(value="")
+        self.cr_min = tk.StringVar(value="0.01")
+        self.cr_max = tk.StringVar(value="0.07")
+        self.cr_marge = tk.StringVar(value="0.20")
 
         self._styles()
         self._construire()
@@ -99,6 +110,7 @@ class Interface(tk.Tk):
         s.configure("Carte.TCheckbutton", background=CARTE)
         s.map("Carte.TCheckbutton", background=[("active", CARTE)])
         s.configure("TEntry", padding=4, fieldbackground="white")
+        s.configure("TCombobox", padding=3, fieldbackground="white")
         s.configure("TNotebook", borderwidth=0)
         s.configure("TNotebook.Tab", padding=(18, 8), background="#e3e8ee")
         s.map("TNotebook.Tab",
@@ -125,7 +137,7 @@ class Interface(tk.Tk):
         racine.pack(fill="both", expand=True)
 
         ttk.Label(racine, text="Acquisition moteur CC", style="Titre.TLabel").pack(anchor="w")
-        ttk.Label(racine, text="Choisis un mode, renseigne les paramètres, puis lance.",
+        ttk.Label(racine, text="Choisis une cible, renseigne les paramètres, puis lance.",
                   style="Sous.TLabel").pack(anchor="w", pady=(0, 12))
 
         self._barre_cible(racine)
@@ -136,7 +148,7 @@ class Interface(tk.Tk):
         self._onglet_dataset()
         self._onglet_multi()
         self._onglet_consignes()
-        self.onglets.bind("<<NotebookTabChanged>>", lambda e: self._maj_boutons())
+        self.onglets.bind("<<NotebookTabChanged>>", lambda e: self._changement_onglet())
 
         barre = ttk.Frame(racine)
         barre.pack(fill="x", pady=12)
@@ -166,26 +178,107 @@ class Interface(tk.Tk):
         self.console.pack(side="left", fill="both", expand=True)
 
     def _barre_cible(self, parent):
-        """Choix de la cible : moteur réel (Arduino) ou simulation Simulink."""
+        """Choix de la cible (Arduino / Simulink) et de la perturbation Cr(t)."""
         cadre = ttk.Frame(parent, style="Cible.TFrame", padding=(12, 8))
         cadre.pack(fill="x", pady=(0, 10))
-        ttk.Label(cadre, text="Cible", style="Section.TLabel").pack(side="left")
+
+        # Ligne 1 : Cible matérielle ou simulation + modèle Simulink
+        ligne1 = ttk.Frame(cadre, style="Carte.TFrame")
+        ligne1.pack(fill="x")
+        ttk.Label(ligne1, text="Cible", style="Section.TLabel").pack(side="left")
         for texte, valeur in (("Moteur réel (Arduino)", False), ("Simulation Simulink", True)):
-            ttk.Radiobutton(cadre, text=texte, value=valeur, variable=self.mode_sim,
+            ttk.Radiobutton(ligne1, text=texte, value=valeur, variable=self.mode_sim,
                             style="Carte.TRadiobutton", command=self._maj_cible).pack(
                 side="left", padx=(14, 0))
-        ttk.Label(cadre, text="Modèle", style="Carte.TLabel").pack(side="left", padx=(24, 6))
-        self.entree_modele = ttk.Entry(cadre, textvariable=self.modele_sim, width=22)
+        ttk.Label(ligne1, text="Modèle", style="Carte.TLabel").pack(side="left", padx=(24, 6))
+        self.entree_modele = ttk.Entry(ligne1, textvariable=self.modele_sim, width=20)
         self.entree_modele.pack(side="left")
-        self.aide_cible = ttk.Label(cadre, text="", style="Aide.TLabel")
+        self.aide_cible = ttk.Label(ligne1, text="", style="Aide.TLabel")
         self.aide_cible.pack(side="left", padx=14)
+
+        # Ligne 2 : Perturbation de couple Cr(t) (Simulation uniquement)
+        ligne2 = ttk.Frame(cadre, style="Carte.TFrame")
+        ligne2.pack(fill="x", pady=(8, 0))
+        ttk.Label(ligne2, text="Perturbation Cr", style="Section.TLabel").pack(side="left")
+        self.combo_cr = ttk.Combobox(
+            ligne2,
+            textvariable=self.mode_cr,
+            values=("aucune", "constante", "aleatoire"),
+            state="readonly",
+            width=12,
+        )
+        self.combo_cr.pack(side="left", padx=(10, 12))
+        self.combo_cr.bind("<<ComboboxSelected>>", lambda e: self._on_mode_cr_change())
+
+        # Sous-cadre dynamique selon le mode Cr choisi
+        self.zone_params_cr = ttk.Frame(ligne2, style="Carte.TFrame")
+        self.zone_params_cr.pack(side="left", fill="x", expand=True)
+
+        # Widgets pour mode_cr = "constante"
+        self.cadre_cr_const = ttk.Frame(self.zone_params_cr, style="Carte.TFrame")
+        ttk.Label(self.cadre_cr_const, text="Couple Cr (N.m)", style="Carte.TLabel").pack(side="left")
+        ttk.Entry(self.cadre_cr_const, textvariable=self.cr_constante, width=7).pack(side="left", padx=(4, 12))
+        ttk.Label(self.cadre_cr_const, text="t début (s)", style="Carte.TLabel").pack(side="left")
+        ttk.Entry(self.cadre_cr_const, textvariable=self.cr_t_debut, width=6).pack(side="left", padx=(4, 12))
+        ttk.Label(self.cadre_cr_const, text="t fin (s)", style="Carte.TLabel").pack(side="left")
+        ttk.Entry(self.cadre_cr_const, textvariable=self.cr_t_fin, width=6).pack(side="left", padx=(4, 8))
+        ttk.Label(self.cadre_cr_const, text="(t fin vide = jusqu'à la fin)", style="Aide.TLabel").pack(side="left")
+
+        # Widgets pour mode_cr = "aleatoire"
+        self.cadre_cr_alea = ttk.Frame(self.zone_params_cr, style="Carte.TFrame")
+        ttk.Label(self.cadre_cr_alea, text="Cr min (N.m)", style="Carte.TLabel").pack(side="left")
+        ttk.Entry(self.cadre_cr_alea, textvariable=self.cr_min, width=7).pack(side="left", padx=(4, 10))
+        ttk.Label(self.cadre_cr_alea, text="Cr max (N.m)", style="Carte.TLabel").pack(side="left")
+        ttk.Entry(self.cadre_cr_alea, textvariable=self.cr_max, width=7).pack(side="left", padx=(4, 10))
+        ttk.Label(self.cadre_cr_alea, text="Garde PWM (s)", style="Carte.TLabel").pack(side="left")
+        ttk.Entry(self.cadre_cr_alea, textvariable=self.cr_marge, width=6).pack(side="left", padx=(4, 8))
+        ttk.Label(self.cadre_cr_alea, text="(écart min avec fronts PWM)", style="Aide.TLabel").pack(side="left")
+
+        # Label pour mode_cr = "aucune" ou mode moteur réel
+        self.lbl_cr_info = ttk.Label(self.zone_params_cr, text="", style="Aide.TLabel")
+
         self._maj_cible()
+
+    def _on_mode_cr_change(self):
+        self.mode_cr_manuel = True
+        self._maj_panneau_cr()
+
+    def _maj_panneau_cr(self):
+        self.cadre_cr_const.pack_forget()
+        self.cadre_cr_alea.pack_forget()
+        self.lbl_cr_info.pack_forget()
+
+        if not self.mode_sim.get():
+            self.combo_cr.configure(state="disabled")
+            self.lbl_cr_info.configure(text="Disponible uniquement en simulation Simulink")
+            self.lbl_cr_info.pack(side="left")
+            return
+
+        self.combo_cr.configure(state="readonly")
+        mode = self.mode_cr.get()
+        if mode == "constante":
+            self.cadre_cr_const.pack(side="left")
+        elif mode == "aleatoire":
+            self.cadre_cr_alea.pack(side="left")
+        else:
+            self.lbl_cr_info.configure(text="Aucune perturbation de couple appliquée (Cr = 0 N.m)")
+            self.lbl_cr_info.pack(side="left")
 
     def _maj_cible(self):
         sim = self.mode_sim.get()
         self.entree_modele.configure(state="normal" if sim else "disabled")
         self.aide_cible.configure(
-            text="les temps de repos sont ignorés en simulation" if sim else "")
+            text="les temps de repos sont ignorés en simulation" if sim else ""
+        )
+        self._maj_panneau_cr()
+
+    def _changement_onglet(self):
+        onglet = self.onglets.index(self.onglets.select())
+        if not self.mode_cr_manuel:
+            # Par défaut : aléatoire sur multi-échelons, aucune sur échelon simple / dataset
+            self.mode_cr.set("aleatoire" if onglet == 2 else "aucune")
+            self._maj_panneau_cr()
+        self._maj_boutons()
 
     def _nouvel_onglet(self, titre):
         page = ttk.Frame(self.onglets, style="Carte.TFrame", padding=16)
@@ -349,7 +442,6 @@ class Interface(tk.Tk):
             raise ValueError(f"La durée max d'un échelon doit être d'au moins {r['duree_min_ms']} ms (minimum).")
         if r["pwm_min_pct"] > r["pwm_max_pct"]:
             raise ValueError(f"Le PWM max doit être d'au moins {r['pwm_min_pct']} % (minimum).")
-        # Un maximum plus bas que le minimum d'échelons l'emporte
         r["commande_nb_min"] = min(r["commande_nb_min"], r["commande_nb_max"])
         return r
 
@@ -370,7 +462,7 @@ class Interface(tk.Tk):
         for _ in range(nombre * 200):
             seq = module.create_echantillon(**r)
             while sum(d for d, _ in seq) > limite_ms:
-                seq.pop()  # retirer la fin ne casse aucune autre contrainte
+                seq.pop()
             if tuple(seq) not in vues:
                 vues.add(tuple(seq))
                 sequences.append(seq)
@@ -623,7 +715,6 @@ class Interface(tk.Tk):
         except ValueError:
             genre = "un nombre entier" if entier else "un nombre"
             raise ValueError(f"« {libelle} » doit être {genre}.")
-        # La forme "not (...)" rejette aussi nan
         if not (mini < valeur if strict else mini <= valeur) or valeur == float("inf"):
             signe = "supérieur à" if strict else "au moins égal à"
             raise ValueError(f"« {libelle} » doit être {signe} {mini:g}.")
@@ -642,8 +733,39 @@ class Interface(tk.Tk):
             raise ValueError('Le nom du test ne doit pas contenir < > : " / \\ | ? *')
         return nom
 
+    def _parametres_perturbation(self):
+        """Valide et retourne les arguments de perturbation Cr pour START.py."""
+        n = self._nombre
+        mode = self.mode_cr.get().strip()
+        params = {"mode_cr": mode}
+
+        if mode == "constante":
+            params["cr_constante_nm"] = n(self.cr_constante, "Couple Cr (N.m)", mini=0.0)
+            t_deb = n(self.cr_t_debut, "t début Cr (s)", mini=0.0)
+            params["t_debut_cr_s"] = t_deb
+
+            t_fin_txt = self.cr_t_fin.get().strip()
+            if t_fin_txt:
+                t_fin = n(self.cr_t_fin, "t fin Cr (s)", strict=True)
+                if t_fin <= t_deb:
+                    raise ValueError("« t fin Cr (s) » doit être supérieur à « t début Cr (s) ».")
+                params["t_fin_cr_s"] = t_fin
+            else:
+                params["t_fin_cr_s"] = None
+
+        elif mode == "aleatoire":
+            c_min = n(self.cr_min, "Cr min (N.m)", mini=0.0)
+            c_max = n(self.cr_max, "Cr max (N.m)", mini=0.0)
+            if c_min > c_max:
+                raise ValueError("« Cr max (N.m) » doit être supérieur ou égal à « Cr min (N.m) ».")
+            params["cr_min_nm"] = c_min
+            params["cr_max_nm"] = c_max
+            params["marge_garde_s"] = n(self.cr_marge, "Garde PWM (s)", mini=0.0)
+
+        return params
+
     def _parametres(self):
-        """Renvoie (fonction de START.py, arguments) en ajoutant la cible choisie."""
+        """Renvoie (fonction de START.py, arguments) en ajoutant la cible et Cr."""
         fonction, params = self._parametres_onglet()
         sim = self.mode_sim.get()
         params["simulation"] = sim
@@ -654,6 +776,7 @@ class Interface(tk.Tk):
             if modele.lower().endswith(".slx"):
                 modele = modele[:-4]
             params["modele_simulink"] = modele
+            params.update(self._parametres_perturbation())
         return fonction, params
 
     def _parametres_onglet(self):
@@ -694,7 +817,7 @@ class Interface(tk.Tk):
         fichier = self.m_csv.get().strip()
         if not fichier:
             raise ValueError("Aucune consigne : clique sur « Génération automatique » ou choisis un CSV.")
-        chemin = os.path.join(DOSSIER, fichier)  # un chemin absolu reste inchangé
+        chemin = os.path.join(DOSSIER, fichier)
         if not os.path.isfile(chemin):
             raise ValueError(f"Fichier d'échantillons introuvable :\n{chemin}")
         params["csv_echantillon"] = chemin
@@ -746,7 +869,6 @@ class Interface(tk.Tk):
         self._maj_boutons()
 
     def _maj_boutons(self):
-        # Pas de lancement depuis l'onglet « Consignes », ni pendant une acquisition
         libre = self.processus is None and self.onglets.index(self.onglets.select()) != 3
         self.btn_lancer.configure(state="normal" if libre else "disabled")
 
@@ -758,7 +880,6 @@ class Interface(tk.Tk):
         if self.processus is None:
             return
         if not self.arret_demande:
-            # Arrêt propre : le code d'acquisition reçoit un KeyboardInterrupt
             self.arret_demande = True
             open(self.fichier_stop, "w").close()
             self.etat.configure(text="Arrêt demandé…", foreground=DANGER)
@@ -830,7 +951,7 @@ if __name__ == "__main__":
         executer_acquisition(*sys.argv[2:])
     else:
         if sys.platform == "win32":
-            try:  # texte net sur les écrans à mise à l'échelle
+            try:
                 import ctypes
                 ctypes.windll.shcore.SetProcessDpiAwareness(1)
             except Exception:

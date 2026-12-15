@@ -1,120 +1,231 @@
 # ------------------------------------------------------------ #
-# Description : Entraînement et validation des deux modèles
-#               supervisés en cascade (Boucle Vitesse et Boucle
-#               Courant) avec Scikit-Learn et Joblib.
+# Description : Entraînement des deux boucles de la cascade :
+#               - Option A : régression directe (Ridge, Poly2, MLP)
+#               - Option B : PID adaptatif à gains positifs
+#                            [Kp(X), Ki(X), Kd(X)] inspiré de
+#                            Michel Owayjan (TD3 / Adaptive PID).
 # ------------------------------------------------------------ #
 
 import os
-import time
 import joblib
 import numpy as np
 from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_absolute_error, r2_score
-from sklearn.model_selection import GroupShuffleSplit
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.neural_network import MLPRegressor
-from sklearn.pipeline import make_pipeline
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import PolynomialFeatures, StandardScaler
 
-DOSSIER_SCRIPT = (
-    os.path.dirname(os.path.abspath(__file__))
-    if "__file__" in globals()
-    else os.getcwd()
-)
+
+def _softplus(z):
+    z_clip = np.clip(z, -20.0, 20.0)
+    return np.log1p(np.exp(z_clip))
 
 
-def _candidats_modeles():
-    """Retourne les pipelines candidats adaptés au temps réel (Te ~ 1.2 ms)."""
-    return {
-        "Ridge_Lineaire": make_pipeline(
-            StandardScaler(),
-            Ridge(alpha=1.0),
-        ),
-        "Poly2_Ridge": make_pipeline(
-            StandardScaler(),
-            PolynomialFeatures(degree=2, include_bias=False),
-            Ridge(alpha=1.0),
-        ),
-        "MLP_Leger_32x32": make_pipeline(
-            StandardScaler(),
-            MLPRegressor(
-                hidden_layer_sizes=(32, 32),
-                activation="relu",
-                max_iter=200,
+def _sigmoid(z):
+    z_clip = np.clip(z, -20.0, 20.0)
+    return 1.0 / (1.0 + np.exp(-z_clip))
+
+
+class ModelePIDAdaptatif:
+    """
+    Option B (inspirée des travaux de Michel Owayjan) :
+    Prédit 3 gains adaptatifs positifs [Kp(X), Ki(X), Kd(X)] à partir
+    de l'état normalisé X, puis calcule :
+        u_hat = u_base + Kp(X)*e + Ki(X)*Ie + Kd(X)*de
+    """
+
+    def __init__(self, n_hidden=24, lr=0.005, epochs=180, batch_size=512, l2=1e-4, seed=42):
+        self.n_hidden = n_hidden
+        self.lr = lr
+        self.epochs = epochs
+        self.batch_size = batch_size
+        self.l2 = l2
+        self.seed = seed
+        self.mean_ = None
+        self.scale_ = None
+        self.W1 = None
+        self.b1 = None
+        self.W2 = None
+        self.b2 = None
+
+    def _normaliser(self, X):
+        return (X - self.mean_) / self.scale_
+
+    def predire_gains(self, X):
+        """Retourne un tableau (N, 3) contenant [Kp, Ki, Kd] > 0."""
+        Xn = self._normaliser(X)
+        h = np.tanh(Xn @ self.W1 + self.b1)
+        gains = _softplus(h @ self.W2 + self.b2)
+        return gains
+
+    def predict(self, X, pid_terms):
+        """
+        pid_terms : colonnes [e, Ie, de, u_base]
+        """
+        gains = self.predire_gains(X)
+        e, ie, de, u_base = pid_terms[:, 0], pid_terms[:, 1], pid_terms[:, 2], pid_terms[:, 3]
+        return u_base + gains[:, 0] * e + gains[:, 1] * ie + gains[:, 2] * de
+
+    def fit(self, X, pid_terms, y):
+        rng = np.random.default_rng(self.seed)
+        self.mean_ = X.mean(axis=0)
+        self.scale_ = np.where(X.std(axis=0) < 1e-8, 1.0, X.std(axis=0))
+        Xn = self._normaliser(X)
+
+        n_samples, n_features = Xn.shape
+        self.W1 = rng.normal(0.0, 0.15 / np.sqrt(n_features), size=(n_features, self.n_hidden))
+        self.b1 = np.zeros(self.n_hidden)
+        self.W2 = rng.normal(0.0, 0.05, size=(self.n_hidden, 3))
+        self.b2 = np.array([-1.5, -1.5, -2.5])  # démarre avec de petits gains positifs
+
+        # États Adam
+        params = [self.W1, self.b1, self.W2, self.b2]
+        m = [np.zeros_like(p) for p in params]
+        v = [np.zeros_like(p) for p in params]
+        t_step = 0
+
+        e = pid_terms[:, 0]
+        ie = pid_terms[:, 1]
+        de = pid_terms[:, 2]
+        u_base = pid_terms[:, 3]
+        P_mat = np.column_stack([e, ie, de])
+
+        for _ in range(self.epochs):
+            perm = rng.permutation(n_samples)
+            for start in range(0, n_samples, self.batch_size):
+                idx = perm[start : start + self.batch_size]
+                xb = Xn[idx]
+                pb = P_mat[idx]
+                ub = u_base[idx]
+                yb = y[idx]
+                bs = len(idx)
+
+                # Passe avant
+                z1 = xb @ self.W1 + self.b1
+                h = np.tanh(z1)
+                z2 = h @ self.W2 + self.b2
+                gains = _softplus(z2)
+                y_hat = ub + np.sum(gains * pb, axis=1)
+
+                # Gradient MSE
+                err = (y_hat - yb) * (2.0 / bs)
+                d_gains = err[:, None] * pb
+                d_z2 = d_gains * _sigmoid(z2)
+
+                dW2 = h.T @ d_z2 + self.l2 * self.W2
+                db2 = np.sum(d_z2, axis=0)
+                dh = d_z2 @ self.W2.T
+                dz1 = dh * (1.0 - h ** 2)
+                dW1 = xb.T @ dz1 + self.l2 * self.W1
+                db1 = np.sum(dz1, axis=0)
+
+                grads = [dW1, db1, dW2, db2]
+                t_step += 1
+                for i_p, (p, g) in enumerate(zip(params, grads)):
+                    m[i_p] = 0.9 * m[i_p] + 0.1 * g
+                    v[i_p] = 0.999 * v[i_p] + 0.001 * (g ** 2)
+                    m_hat = m[i_p] / (1.0 - 0.9 ** t_step)
+                    v_hat = v[i_p] / (1.0 - 0.999 ** t_step)
+                    p -= self.lr * m_hat / (np.sqrt(v_hat) + 1e-8)
+
+        return self
+
+
+def _evaluer(y_vrai, y_pred):
+    rmse = float(np.sqrt(mean_squared_error(y_vrai, y_pred)))
+    mae = float(mean_absolute_error(y_vrai, y_pred))
+    r2 = float(r2_score(y_vrai, y_pred))
+    return {"rmse": rmse, "mae": mae, "r2": r2}
+
+
+def _entrainer_une_boucle(nom_boucle, X_tr, PID_tr, y_tr, X_va, PID_va, y_va):
+    """Entraîne les candidats Option A et Option B pour une boucle donnée."""
+    print(f"\n--- Entraînement {nom_boucle} ---")
+    candidats_opt_a = {
+        "ridge": Pipeline([
+            ("scaler", StandardScaler()),
+            ("reg", Ridge(alpha=1.0)),
+        ]),
+        "poly2": Pipeline([
+            ("scaler", StandardScaler()),
+            ("poly", PolynomialFeatures(degree=2, include_bias=False)),
+            ("reg", Ridge(alpha=5.0)),
+        ]),
+        "mlp": Pipeline([
+            ("scaler", StandardScaler()),
+            ("reg", MLPRegressor(
+                hidden_layer_sizes=(32, 16),
+                activation="tanh",
+                max_iter=150,
                 early_stopping=True,
                 random_state=42,
-            ),
-        ),
+            )),
+        ]),
+    }
+
+    resultats_a = {}
+    meilleur_nom = None
+    meilleur_rmse = float("inf")
+
+    for nom, modele in candidats_opt_a.items():
+        modele.fit(X_tr, y_tr)
+        pred = modele.predict(X_va)
+        scores = _evaluer(y_va, pred)
+        resultats_a[nom] = {"modele": modele, "scores": scores}
+        print(f"  [Option A - {nom:<5}] RMSE={scores['rmse']:.5f} | MAE={scores['mae']:.5f} | R2={scores['r2']:.4f}")
+        if scores["rmse"] < meilleur_rmse:
+            meilleur_rmse = scores["rmse"]
+            meilleur_nom = nom
+
+    # Option B : PID adaptatif Owayjan
+    modele_pid = ModelePIDAdaptatif(n_hidden=24, lr=0.005, epochs=180, seed=42)
+    modele_pid.fit(X_tr, PID_tr, y_tr)
+    pred_b = modele_pid.predict(X_va, PID_va)
+    scores_b = _evaluer(y_va, pred_b)
+    gains_moy = modele_pid.predire_gains(X_va).mean(axis=0)
+    print(
+        f"  [Option B - PID  ] RMSE={scores_b['rmse']:.5f} | MAE={scores_b['mae']:.5f} | "
+        f"R2={scores_b['r2']:.4f} | Gains moy (Kp={gains_moy[0]:.4f}, Ki={gains_moy[1]:.4f}, Kd={gains_moy[2]:.6f})"
+    )
+
+    return {
+        "option_a": resultats_a,
+        "meilleur_option_a": meilleur_nom,
+        "option_b": {"modele": modele_pid, "scores": scores_b},
     }
 
 
-def _selectionner_meilleur_modele(X, y, groupes, nom_boucle):
-    gss = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
-    train_idx, test_idx = next(gss.split(X, y, groupes))
-    X_train, y_train = X[train_idx], y[train_idx]
-    X_test, y_test = X[test_idx], y[test_idx]
+def entrainer_controleur_cascade(chemin_dataset="modeles_ia/dataset_cascade.joblib"):
+    """Entraîne les deux étages de la cascade (Option A et Option B) et exporte le bundle."""
+    racine = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+    chemin_pkl = chemin_dataset if os.path.isabs(chemin_dataset) else os.path.join(racine, chemin_dataset)
 
-    print(f"\n=== Entraînement : {nom_boucle} ({len(y_train)} train / {len(y_test)} test) ===")
-    meilleur_nom = None
-    meilleur_pipe = None
-    meilleur_r2 = -np.inf
+    data = joblib.load(chemin_pkl)
+    tr, va = data["train"], data["val"]
 
-    for nom, pipe in _candidats_modeles().items():
-        t0 = time.perf_counter()
-        pipe.fit(X_train, y_train)
-        duree_fit = time.perf_counter() - t0
-
-        y_pred = pipe.predict(X_test)
-        r2 = r2_score(y_test, y_pred)
-        mae = mean_absolute_error(y_test, y_pred)
-
-        # Mesure du temps d'inférence pour 1 pas de calcul temps réel
-        échantillon_1 = X_test[:1]
-        t_inf0 = time.perf_counter()
-        for _ in range(500):
-            pipe.predict(échantillon_1)
-        temps_pas_us = ((time.perf_counter() - t_inf0) / 500.0) * 1e6
-
-        print(
-            f"  - {nom:<18} | R² = {r2:.4f} | MAE = {mae:.4f} | "
-            f"Fit = {duree_fit:.2f}s | Inférence = {temps_pas_us:.1f} µs/pas"
-        )
-
-        if r2 > meilleur_r2:
-            meilleur_r2 = r2
-            meilleur_nom = nom
-            meilleur_pipe = pipe
-
-    print(f"  -> Modèle retenu pour {nom_boucle} : {meilleur_nom} (R² = {meilleur_r2:.4f})")
-    return meilleur_pipe, meilleur_nom, meilleur_r2
-
-
-def entrainer_controleur_cascade(
-    fichier_npz="dataset_cascade_pret.npz",
-    fichier_modele="modele_cascade_moteur.joblib",
-):
-    chemin_npz = os.path.join(DOSSIER_SCRIPT, fichier_npz)
-    data = np.load(chemin_npz)
-
-    modele_vit, nom_vit, r2_vit = _selectionner_meilleur_modele(
-        data["X_vitesse"], data["y_vitesse"], data["grp_vitesse"],
-        nom_boucle="BOUCLE EXTERNE (Vitesse -> I_ref)",
+    res_ext = _entrainer_une_boucle(
+        "BOUCLE EXTERNE (Vitesse -> Courant I*)",
+        tr["X_ext"], tr["PID_ext"], tr["y_ext"],
+        va["X_ext"], va["PID_ext"], va["y_ext"],
     )
-    modele_cur, nom_cur, r2_cur = _selectionner_meilleur_modele(
-        data["X_courant"], data["y_courant"], data["grp_courant"],
-        nom_boucle="BOUCLE INTERNE (Courant -> PWM)",
+    res_int = _entrainer_une_boucle(
+        "BOUCLE INTERNE (Courant -> PWM)",
+        tr["X_int"], tr["PID_int"], tr["y_int"],
+        va["X_int"], va["PID_int"], va["y_int"],
     )
 
     bundle = {
-        "modele_vitesse": modele_vit,
-        "modele_courant": modele_cur,
-        "nom_vitesse": nom_vit,
-        "nom_courant": nom_cur,
-        "r2_vitesse": r2_vit,
-        "r2_courant": r2_cur,
-        "i_max_securite": float(np.percentile(data["y_vitesse"], 99.5) * 1.25),
+        "externe": res_ext,
+        "interne": res_int,
+        "meta": data["meta"],
     }
 
-    chemin_modele = os.path.join(DOSSIER_SCRIPT, fichier_modele)
+    dossier_sortie = os.path.dirname(chemin_pkl)
+    chemin_modele = os.path.join(dossier_sortie, "controleur_cascade_ia.joblib")
     joblib.dump(bundle, chemin_modele)
     print(f"\n[TRAIN] Contrôleur cascade sauvegardé dans : {chemin_modele}")
     return chemin_modele
+
+
+if __name__ == "__main__":
+    entrainer_controleur_cascade()

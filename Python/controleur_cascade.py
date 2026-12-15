@@ -1,129 +1,162 @@
 # ------------------------------------------------------------ #
-# Description : Contrôleur temps réel en cascade (Vitesse ->
-#               Courant -> PWM) supportant le mode 100% supervisé
-#               et le mode hybride (PI cascade + Feedforward IA).
+# Description : Contrôleur cascade temps réel pour moteur CC.
+#               - Bascule à chaud entre Option A (commande directe)
+#                 et Option B (PID adaptatif Owayjan Kp, Ki, Kd).
+#               - Borne de courant I_max configurable à tout moment.
+#               - Inférence vectorisée < 0.2 ms adaptée au PC Python.
 # ------------------------------------------------------------ #
 
-from collections import deque
 import os
 import joblib
 import numpy as np
 
-DOSSIER_SCRIPT = (
-    os.path.dirname(os.path.abspath(__file__))
-    if "__file__" in globals()
-    else os.getcwd()
-)
 
-
-class CorrecteurPI:
-    """Correcteur PI discret avec anti-windup (utilisé en mode hybride)."""
-
-    def __init__(self, kp, ki, out_min, out_max):
-        self.kp = kp
-        self.ki = ki
-        self.out_min = out_min
-        self.out_max = out_max
-        self.integrale = 0.0
-
-    def reset(self):
-        self.integrale = 0.0
-
-    def calculer(self, erreur, dt):
-        p = self.kp * erreur
-        self.integrale += self.ki * erreur * dt
-        self.integrale = float(np.clip(self.integrale, self.out_min, self.out_max))
-        sortie = p + self.integrale
-        return float(np.clip(sortie, self.out_min, self.out_max))
-
-
-class ControleurCascadeMoteur:
-    """
-    Contrôleur en cascade prêt pour l'exécution temps réel sous Python.
-    - mode="supervise" : commande 100% apprentissage supervisé
-    - mode="hybride"   : commande supervisée (Feedforward) + PI en cascade (résiduel)
-    """
-
+class ControleurCascade:
     def __init__(
         self,
-        chemin_modele="modele_cascade_moteur.joblib",
-        mode="supervise",
-        te=0.0011985,
-        i_max=0.25,
-        gains_pi_vitesse=(0.03, 0.4),
-        gains_pi_courant=(120.0, 1800.0),
+        chemin_modele="modeles_ia/controleur_cascade_ia.joblib",
+        mode="option_a",
+        sous_modele_a=None,
+        i_min_A=0.0,
+        i_max_A=0.16,
+        pwm_min=0.0,
+        pwm_max=100.0,
+        te=None,
     ):
-        if mode not in ("supervise", "hybride"):
-            raise ValueError("Le mode doit être 'supervise' ou 'hybride'.")
+        """
+        Paramètres :
+        - mode          : "option_a" (commande directe) ou "option_b" (PID adaptatif Owayjan)
+        - sous_modele_a : "ridge", "poly2", "mlp" (None = meilleur modèle validé automatiquement)
+        - i_min_A       : borne basse de courant (A) (0.0 pour pont unidirectionnel, -i_max_A si 4 quadrants)
+        - i_max_A       : borne haute de sécurité du courant moteur (A), modifiable via set_limite_courant()
+        """
+        racine = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+        chemin_pkl = chemin_modele if os.path.isabs(chemin_modele) else os.path.join(racine, chemin_modele)
 
-        chemin_abs = (
-            chemin_modele
-            if os.path.isabs(chemin_modele)
-            else os.path.join(DOSSIER_SCRIPT, chemin_modele)
+        self.bundle = joblib.load(chemin_pkl)
+        self.meta = self.bundle["meta"]
+        self.te = float(te if te is not None else self.meta["te"])
+
+        self.alpha_w = float(np.exp(-self.te / self.meta["tau_int_vitesse_s"]))
+        self.alpha_i = float(np.exp(-self.te / self.meta["tau_int_courant_s"]))
+
+        self.i_min_A = float(i_min_A)
+        self.i_max_A = float(i_max_A)
+        self.pwm_min = float(pwm_min)
+        self.pwm_max = float(pwm_max)
+
+        self.mode = None
+        self.sous_modele_a = sous_modele_a
+        self.set_mode(mode, sous_modele_a)
+        self.reset()
+
+    def set_mode(self, mode, sous_modele_a=None):
+        """Permet de basculer dynamiquement entre 'option_a' et 'option_b'."""
+        mode_norm = mode.lower().strip()
+        if mode_norm not in ("option_a", "option_b"):
+            raise ValueError("Le mode doit être 'option_a' ou 'option_b'.")
+        self.mode = mode_norm
+        if sous_modele_a is not None:
+            self.sous_modele_a = sous_modele_a
+
+        if self.mode == "option_a":
+            nom_ext = self.sous_modele_a or self.bundle["externe"]["meilleur_option_a"]
+            nom_int = self.sous_modele_a or self.bundle["interne"]["meilleur_option_a"]
+            self.mod_ext = self.bundle["externe"]["option_a"][nom_ext]["modele"]
+            self.mod_int = self.bundle["interne"]["option_a"][nom_int]["modele"]
+        else:
+            self.mod_ext = self.bundle["externe"]["option_b"]["modele"]
+            self.mod_int = self.bundle["interne"]["option_b"]["modele"]
+
+    def set_limite_courant(self, i_max_A, i_min_A=None):
+        """Modifie à chaud la saturation de courant I* de la boucle externe."""
+        self.i_max_A = float(i_max_A)
+        if i_min_A is not None:
+            self.i_min_A = float(i_min_A)
+
+    def reset(self):
+        """Réinitialise les états internes (intégrateurs, dérivées, retards)."""
+        self.ie_w = 0.0
+        self.e_w_prev = 0.0
+        self.w_prev = 0.0
+
+        self.ie_i = 0.0
+        self.e_i_prev = 0.0
+        self.i_prev = 0.0
+        self.pwm_prev = 0.0
+        self.initialise = False
+        self.derniers_gains = {}
+
+    def step(self, w_consigne, w_mesure, i_mesure):
+        """
+        Calcule un pas d'échantillonnage de la cascade complète :
+            (w_consigne, w_mesure, i_mesure) -> (pwm_pct, i_consigne_A)
+        """
+        if not self.initialise:
+            self.w_prev = float(w_mesure)
+            self.i_prev = float(i_mesure)
+            self.e_w_prev = float(w_consigne - w_mesure)
+            self.initialise = True
+
+        # ============================================================== #
+        # 1. BOUCLE EXTERNE : Vitesse -> Consigne de courant I*          #
+        # ============================================================== #
+        e_w = float(w_consigne - w_mesure)
+        de_w = (e_w - self.e_w_prev) / self.te
+        ie_w_cand = self.alpha_w * self.ie_w + e_w * self.te
+
+        x_ext = np.array(
+            [[e_w, ie_w_cand, de_w, w_mesure, self.w_prev, i_mesure, self.i_prev]],
+            dtype=float,
         )
-        bundle = joblib.load(chemin_abs)
 
-        self.modele_vitesse = bundle["modele_vitesse"]
-        self.modele_courant = bundle["modele_courant"]
-        self.mode = mode
-        self.te = te
-        self.i_max = min(i_max, bundle.get("i_max_securite", i_max))
-
-        # Correcteurs PI prêts pour le basculement en mode hybride
-        self.pi_vitesse = CorrecteurPI(*gains_pi_vitesse, out_min=-self.i_max, out_max=self.i_max)
-        self.pi_courant = CorrecteurPI(*gains_pi_courant, out_min=-100.0, out_max=100.0)
-
-        # Mémoires glissantes des états passés
-        self.hist_w = deque([0.0, 0.0, 0.0], maxlen=3)
-        self.hist_i = deque([0.0, 0.0], maxlen=2)
-
-    def reset(self, w_init=0.0, i_init=0.0):
-        """Réinitialise les états passés et les intégrateurs avant un nouvel essai."""
-        self.hist_w = deque([w_init, w_init, w_init], maxlen=3)
-        self.hist_i = deque([i_init, i_init], maxlen=2)
-        self.pi_vitesse.reset()
-        self.pi_courant.reset()
-
-    def pas_de_calcul(self, omega_ref, omega_mes, i_mes, dt=None):
-        """
-        Calcule la consigne de courant I_ref et le rapport cyclique PWM (%)
-        à partir de la consigne de vitesse et des capteurs à l'instant t.
-
-        Retourne : (pwm_pct, i_ref)
-        """
-        dt = self.te if dt is None else dt
-
-        # Mise à jour des historiques : hist[-1] = t, hist[-2] = t-1, hist[-3] = t-2
-        self.hist_w.append(float(omega_mes))
-        self.hist_i.append(float(i_mes))
-
-        w_t, w_t1, w_t2 = self.hist_w[-1], self.hist_w[-2], self.hist_w[-3]
-        i_t, i_t1 = self.hist_i[-1], self.hist_i[-2]
-
-        # 1. BOUCLE EXTERNE : Vitesse -> Consigne de courant I_ref
-        X_vit = np.array([[omega_ref, w_t, w_t1, w_t2, i_t, i_t1]], dtype=float)
-        i_ref_ia = float(self.modele_vitesse.predict(X_vit)[0])
-
-        if self.mode == "hybride":
-            err_w = omega_ref - w_t
-            i_ref_pi = self.pi_vitesse.calculer(err_w, dt)
-            i_ref = i_ref_ia + i_ref_pi
+        if self.mode == "option_a":
+            i_star_brut = float(self.mod_ext.predict(x_ext)[0])
         else:
-            i_ref = i_ref_ia
+            pid_ext = np.array([[e_w, ie_w_cand, de_w, i_mesure]], dtype=float)
+            i_star_brut = float(self.mod_ext.predict(x_ext, pid_ext)[0])
+            gains_w = self.mod_ext.predire_gains(x_ext)[0]
+            self.derniers_gains["externe"] = tuple(float(g) for g in gains_w)
 
-        # Saturation de sécurité sur le courant admissible par le moteur
-        i_ref = float(np.clip(i_ref, 0.0, self.i_max))
+        # Saturation sur la borne de courant réglable + anti-windup conditionnel
+        i_star = float(np.clip(i_star_brut, self.i_min_A, self.i_max_A))
+        if (self.i_min_A < i_star_brut < self.i_max_A) or (
+            i_star_brut >= self.i_max_A and e_w < 0
+        ) or (i_star_brut <= self.i_min_A and e_w > 0):
+            self.ie_w = ie_w_cand
 
-        # 2. BOUCLE INTERNE : Courant -> Rapport cyclique PWM (%)
-        X_cur = np.array([[i_ref, i_t, i_t1, w_t, w_t1]], dtype=float)
-        pwm_ia = float(self.modele_courant.predict(X_cur)[0])
+        # ============================================================== #
+        # 2. BOUCLE INTERNE : Courant I* -> Commande PWM (%)             #
+        # ============================================================== #
+        e_i = float(i_star - i_mesure)
+        de_i = (e_i - self.e_i_prev) / self.te
+        ie_i_cand = self.alpha_i * self.ie_i + e_i * self.te
 
-        if self.mode == "hybride":
-            err_i = i_ref - i_t
-            pwm_pi = self.pi_courant.calculer(err_i, dt)
-            pwm_cmd = pwm_ia + pwm_pi
+        x_int = np.array(
+            [[e_i, ie_i_cand, de_i, i_mesure, self.i_prev, w_mesure, self.pwm_prev]],
+            dtype=float,
+        )
+
+        if self.mode == "option_a":
+            pwm_brut = float(self.mod_int.predict(x_int)[0])
         else:
-            pwm_cmd = pwm_ia
+            pid_int = np.array([[e_i, ie_i_cand, de_i, self.pwm_prev]], dtype=float)
+            pwm_brut = float(self.mod_int.predict(x_int, pid_int)[0])
+            gains_i = self.mod_int.predire_gains(x_int)[0]
+            self.derniers_gains["interne"] = tuple(float(g) for g in gains_i)
 
-        pwm_cmd = float(np.clip(pwm_cmd, 0.0, 100.0))
-        return pwm_cmd, i_ref
+        # Saturation PWM + anti-windup conditionnel
+        pwm_cmd = float(np.clip(pwm_brut, self.pwm_min, self.pwm_max))
+        if (self.pwm_min < pwm_brut < self.pwm_max) or (
+            pwm_brut >= self.pwm_max and e_i < 0
+        ) or (pwm_brut <= self.pwm_min and e_i > 0):
+            self.ie_i = ie_i_cand
+
+        # Mise à jour des mémoires pour l'instant suivant
+        self.e_w_prev = e_w
+        self.w_prev = float(w_mesure)
+        self.e_i_prev = e_i
+        self.i_prev = float(i_mesure)
+        self.pwm_prev = pwm_cmd
+
+        return pwm_cmd, i_star

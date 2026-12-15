@@ -1,0 +1,4 @@
+nb_commandes,duree1_ms,pwm1_pct,duree2_ms,pwm2_pct,duree3_ms,pwm3_pct,duree4_ms,pwm4_pct,duree5_ms,pwm5_pct,duree6_ms,pwm6_pct,duree7_ms,pwm7_pct,duree8_ms,pwm8_pct
+7,742,51,903,37,610,63,961,75,728,53,548,78,631,63
+7,764,44,851,43,503,34,964,45,585,54,568,52,640,75
+8,790,59,577,49,926,67,928,66,553,76,518,65,549,75,817,87
