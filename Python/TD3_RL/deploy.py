@@ -1,5 +1,8 @@
 """Déploiement (option A) : le PC exécute l'acteur appris et pilote l'Arduino par liaison série.
-Usage : python deploy.py COM3        (la mesure est enregistrée dans mesure.csv)"""
+Usage : python deploy.py COM4        (la mesure est enregistrée dans mesure.csv)"""
+import os
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+
 import struct
 import sys
 import time
@@ -12,7 +15,7 @@ import config as cfg
 from motor_env import Features, N_OBS
 from networks import Actor
 
-PORT = sys.argv[1] if len(sys.argv) > 1 else "COM3"
+PORT = sys.argv[1] if len(sys.argv) > 1 else "COM4"
 DUREE = 10.0                                              # durée de l'essai [s]
 
 
@@ -22,7 +25,8 @@ def consigne(t):
 
 
 actor = Actor(N_OBS, 1)
-actor.load_state_dict(torch.load("actor.pt"))
+actor.load_state_dict(torch.load("actor.pt", map_location="cpu"))
+actor.eval()
 feat, u, log = Features(), 0.0, []
 
 with serial.Serial(PORT, 115200, timeout=1) as ser:
@@ -31,7 +35,11 @@ with serial.Serial(PORT, 115200, timeout=1) as ser:
     ser.write(b"G")                                       # l'Arduino commence à cadencer la boucle
     try:
         for k in range(int(DUREE / cfg.TS)):
-            (raw,) = struct.unpack("<H", ser.read(2))     # vitesse brute mesurée par l'Arduino
+            raw_bytes = ser.read(2)
+            if len(raw_bytes) < 2:
+                print(f"Timeout série à l'itération {k}, arrêt sécurisé.")
+                break
+            (raw,) = struct.unpack("<H", raw_bytes)       # vitesse brute mesurée par l'Arduino
             v, ref = min(raw / cfg.V_MAX, 1.0), consigne(k * cfg.TS)
             with torch.no_grad():
                 a = actor(torch.as_tensor(feat(v, ref, u))).item()

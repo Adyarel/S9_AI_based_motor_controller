@@ -13,7 +13,7 @@
 const uint16_t TN_H       = 799;            // TOP du timer 1 : fréquence MLI = 16 MHz / (2 · TN_H) ≈ 10 kHz
 const uint32_t TS_US      = 10000;          // période d'échantillonnage [µs] : doit valoir TS (config.py)
 const uint32_t TIMEOUT_US = 10 * TS_US;     // sans commande du PC pendant ce délai, le moteur est coupé
-const uint8_t  N_MOY      = 8;              // lectures ADC moyennées par mesure
+const uint8_t  N_MOY      = 24;              // lectures ADC moyennées par mesure
 const uint8_t  PIN_ALIM = A9, PIN_VITESSE = A15;
 
 void setup() {
