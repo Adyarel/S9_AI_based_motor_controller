@@ -223,7 +223,10 @@ def start_multi_echelon(
 
     # Génération automatique des graphiques pour tous les CSV propres
     if os.path.isdir(CLEAN_DIR):
-        fichiers_csv = sorted(f for f in os.listdir(CLEAN_DIR) if f.endswith(".csv"))
+        fichiers_csv = sorted(
+    f for f in os.listdir(CLEAN_DIR)
+    if f.startswith("clean_csv_") and f.endswith(".csv")
+)
         print(f"Génération de {len(fichiers_csv)} graphique(s)...")
         for fichier in fichiers_csv:
             tracer(os.path.join(CLEAN_DIR, fichier), afficher=afficher_courbes)

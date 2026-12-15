@@ -2,6 +2,8 @@
 # Description : Interface graphique de START.py
 #               (mesure simple, dataset, campagne multi-échelons
 #                et génération des consignes)
+#               Cible au choix : moteur réel (Arduino) ou simulation
+#               Simulink (MATLAB), comme MODE_SIMULATION dans START.py.
 #
 # A placer dans le même dossier que START.py, puis :
 #     python interface_moteur.py
@@ -73,6 +75,8 @@ class Interface(tk.Tk):
         self.file_messages = queue.Queue()
         self.sequences = []          # liste de listes [(durée_ms, pwm_pct), ...]
         self.non_enregistre = False  # consignes modifiées depuis le dernier CSV
+        self.mode_sim = tk.BooleanVar(value=False)               # False = moteur réel, True = Simulink
+        self.modele_sim = tk.StringVar(value="modele_moteur_2")  # nom du modèle Simulink
 
         self._styles()
         self._construire()
@@ -104,6 +108,7 @@ class Interface(tk.Tk):
         s.configure("TButton", padding=(12, 5))
         s.configure("Carte.TRadiobutton", background=CARTE)
         s.map("Carte.TRadiobutton", background=[("active", CARTE)])
+        s.configure("Cible.TFrame", background=CARTE, relief="solid", borderwidth=1)
         s.configure("Section.TLabel", background=CARTE, font=("Segoe UI", 10, "bold"))
         hauteur = tkfont.Font(font=police).metrics("linespace") + 6
         s.configure("Treeview", rowheight=hauteur, background="white", fieldbackground="white")
@@ -122,6 +127,8 @@ class Interface(tk.Tk):
         ttk.Label(racine, text="Acquisition moteur CC", style="Titre.TLabel").pack(anchor="w")
         ttk.Label(racine, text="Choisis un mode, renseigne les paramètres, puis lance.",
                   style="Sous.TLabel").pack(anchor="w", pady=(0, 12))
+
+        self._barre_cible(racine)
 
         self.onglets = ttk.Notebook(racine)
         self.onglets.pack(fill="x")
@@ -157,6 +164,28 @@ class Interface(tk.Tk):
         self.console.configure(yscrollcommand=defil.set)
         defil.pack(side="right", fill="y")
         self.console.pack(side="left", fill="both", expand=True)
+
+    def _barre_cible(self, parent):
+        """Choix de la cible : moteur réel (Arduino) ou simulation Simulink."""
+        cadre = ttk.Frame(parent, style="Cible.TFrame", padding=(12, 8))
+        cadre.pack(fill="x", pady=(0, 10))
+        ttk.Label(cadre, text="Cible", style="Section.TLabel").pack(side="left")
+        for texte, valeur in (("Moteur réel (Arduino)", False), ("Simulation Simulink", True)):
+            ttk.Radiobutton(cadre, text=texte, value=valeur, variable=self.mode_sim,
+                            style="Carte.TRadiobutton", command=self._maj_cible).pack(
+                side="left", padx=(14, 0))
+        ttk.Label(cadre, text="Modèle", style="Carte.TLabel").pack(side="left", padx=(24, 6))
+        self.entree_modele = ttk.Entry(cadre, textvariable=self.modele_sim, width=22)
+        self.entree_modele.pack(side="left")
+        self.aide_cible = ttk.Label(cadre, text="", style="Aide.TLabel")
+        self.aide_cible.pack(side="left", padx=14)
+        self._maj_cible()
+
+    def _maj_cible(self):
+        sim = self.mode_sim.get()
+        self.entree_modele.configure(state="normal" if sim else "disabled")
+        self.aide_cible.configure(
+            text="les temps de repos sont ignorés en simulation" if sim else "")
 
     def _nouvel_onglet(self, titre):
         page = ttk.Frame(self.onglets, style="Carte.TFrame", padding=16)
@@ -614,6 +643,20 @@ class Interface(tk.Tk):
         return nom
 
     def _parametres(self):
+        """Renvoie (fonction de START.py, arguments) en ajoutant la cible choisie."""
+        fonction, params = self._parametres_onglet()
+        sim = self.mode_sim.get()
+        params["simulation"] = sim
+        if sim:
+            modele = self.modele_sim.get().strip()
+            if not modele:
+                raise ValueError("Indique le nom du modèle Simulink.")
+            if modele.lower().endswith(".slx"):
+                modele = modele[:-4]
+            params["modele_simulink"] = modele
+        return fonction, params
+
+    def _parametres_onglet(self):
         """Renvoie (nom de la fonction de START.py, arguments) selon l'onglet."""
         n = self._nombre
         onglet = self.onglets.index(self.onglets.select())
@@ -723,7 +766,10 @@ class Interface(tk.Tk):
         elif messagebox.askyesno(
                 "Forcer l'arrêt",
                 "Le programme va être tué sans pouvoir remettre le PWM à 0.\n"
-                "Le moteur peut continuer à tourner : coupe son alimentation.\n\nContinuer ?"):
+                + ("MATLAB / Simulink peut rester ouvert en arrière-plan : ferme-le si besoin."
+                   if self.mode_sim.get() else
+                   "Le moteur peut continuer à tourner : coupe son alimentation.")
+                + "\n\nContinuer ?"):
             if self.processus is not None:
                 self.processus.kill()
 
