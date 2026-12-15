@@ -31,8 +31,8 @@ class Features:
 
 
 class MotorEnv(gym.Env):
-    def __init__(self, noise=cfg.NOISE, perturb=cfg.PERTURB, domain_rand=cfg.DOMAIN_RAND):
-        self.noise, self.perturb, self.domain_rand = noise, perturb, domain_rand
+    def __init__(self, noise=cfg.NOISE, perturb=cfg.PERTURB):
+        self.noise, self.perturb = noise, perturb
         self.feat = Features()
         self.observation_space = spaces.Box(-np.inf, np.inf, (N_OBS,), np.float32)
         self.action_space = spaces.Box(-1.0, 1.0, (1,), np.float32)
@@ -43,17 +43,8 @@ class MotorEnv(gym.Env):
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
-        if self.domain_rand:
-            k_ep = cfg.K * self.np_random.uniform(0.8, 1.2)
-            tau_ep = cfg.TAU * self.np_random.uniform(0.8, 1.2)
-            self.u0 = float(np.clip(cfg.U0 + self.np_random.uniform(-0.04, 0.04), 0.0, 0.25))
-            self.a = float(np.exp(-cfg.TS / tau_ep))
-            self.b = float(k_ep * (1.0 - self.a))
-        else:
-            self.a, self.b, self.u0 = cfg.A, cfg.B, cfg.U0
-
         self.v = float(self.np_random.uniform(0, 0.8))
-        self.u = float(np.clip(self.v / max(self.b / (1.0 - self.a), 0.2) + self.u0, 0.0, 1.0))
+        self.u = float(np.clip(self.v / cfg.K + cfg.U0, 0.0, 1.0))
         self.d, self.t = 0.0, 0
         self.ref = float(self.np_random.uniform(0.1, 0.9))
         self.feat.reset()
@@ -63,8 +54,8 @@ class MotorEnv(gym.Env):
         a = float(np.clip(action[0], -1, 1))
         if self.perturb and self.np_random.random() < cfg.P_PERTURB:
             self.d = float(self.np_random.uniform(0, cfg.D_MAX))
-        u_eff = max(0.0, self.u - self.u0 - self.d)
-        self.v = float(np.clip(self.a * self.v + self.b * u_eff, 0, 1))
+        u_eff = max(0.0, self.u - cfg.U0 - self.d)
+        self.v = float(np.clip(cfg.A * self.v + cfg.B * u_eff, 0, 1))
         self.u = float(np.clip(self.u + a * cfg.DU_MAX, 0, 1))
         if self.np_random.random() < 1 / cfg.REF_HOLD:
             self.ref = float(self.np_random.uniform(0.1, 0.9))
